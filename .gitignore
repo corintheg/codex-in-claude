@@ -1,0 +1,18 @@
+# Seuls les sources du plugin et son installateur sont suivis.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/installer-codex-debian.sh
+!/codex/
+**/.claude-plugin/types/
+**/node_modules/
+**/.env*
+**/.obsidian/
+**/auth.json
+**/*.pem
+**/*.key
+
+!/.claude-plugin/
+
+!/model-picker.json

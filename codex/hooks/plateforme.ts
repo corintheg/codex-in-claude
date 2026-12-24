@@ -1,0 +1,1 @@
+export const executableLinux = 'codex'
