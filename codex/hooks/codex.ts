@@ -17,7 +17,26 @@ export type Evenement =
 
 export const MODELE = 'gpt-6.3-astra'
 
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh']
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+// En Remote Control, Claude Desktop n'affiche ni le bandeau ni de nouveaux modèles :
+// ces anciens modèles de son menu y servent de raccourcis vers ChatGPT.
+const RELAIS = new Map([
+  ['claude-opus-4-8', MODELE],
+  ['claude-opus-4-7', 'gpt-6.2-sol'],
+])
+
+/** Le modèle ChatGPT désigné par un ancien modèle Claude, avec ou sans date ni contexte long. */
+export const relaisDe = (modele: string) =>
+  RELAIS.get(modele.toLowerCase().replace(/\[1m\]$/, '').replace(/-\d{8}$/, ''))
+
+/** L'effort du menu Claude, quand Codex a le même niveau. */
+export const effortEquivalent = (effort: unknown) =>
+  typeof effort === 'string' && EFFORTS.includes(effort) ? effort : undefined
+
+export const enTete = (nom: string, effort: string) => `**ChatGPT · ${nom} · effort ${effort}**`
+
+const sansEnTete = (texte: string) => texte.replace(/^\*\*ChatGPT · [^\n]*\*\*\s*/, '')
 
 const CONSIGNES: Record<Role, string> = {
   relecteur:
@@ -212,7 +231,10 @@ export const sansRappels = (texte: string) =>
 /** Ce que ChatGPT n'a pas encore vu de la conversation, la fin d'abord si c'est trop long. */
 export function historique(lignes: readonly Ligne[], demande: string) {
   const utiles = lignes
-    .map(ligne => ({ role: ligne.role, texte: sansRappels(ligne.text) }))
+    .map(ligne => ({
+      role: ligne.role,
+      texte: ligne.role === 'assistant' ? sansEnTete(sansRappels(ligne.text)) : sansRappels(ligne.text),
+    }))
     .filter(ligne => ligne.texte !== '')
   const derniere = utiles.at(-1)
 

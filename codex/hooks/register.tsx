@@ -10,11 +10,14 @@ import {
   consigne,
   consigneImage,
   EFFORTS,
+  effortEquivalent,
+  enTete,
   historique,
   lireDemande,
   lireLigne,
   lireModeles,
   MODELE,
+  relaisDe,
   sansRappels,
   type Acces,
   type Action,
@@ -44,7 +47,7 @@ type Execution = {
   lu: string | undefined
 }
 
-type Fiche = { role: Role; cwd: string; acces: Acces; reglages?: Demande }
+type Fiche = { role: Role; cwd: string; acces: Acces; reglages?: Demande; annonce?: string }
 
 const PRINCIPALE = 'principale'
 
@@ -65,15 +68,24 @@ const LIMITE_SORTIE = 20_000
 const SECOURS =
   "Tu es un agent de secours. L'intégration Codex n'a pas répondu et tu n'es pas le modèle demandé. N'exécute rien et réponds exactement : « L'intégration Codex n'a pas fonctionné : aucun travail n'a été fait. »"
 
-const REGLAGES = `Pour choisir un autre modèle, commence le prompt par une ligne « modele: <id> » (${MODELE} par défaut ; par exemple gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna). Pour le niveau de réflexion, ajoute une ligne « effort: low|medium|high|xhigh » (medium par défaut). Le prompt doit se suffire à lui-même : l'agent ne voit pas cette conversation.`
+const REGLAGES = `Pour choisir un autre modèle, commence le prompt par une ligne « modele: <id> » (${MODELE} par défaut ; par exemple gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna). Pour le niveau de réflexion, ajoute une ligne « effort: low|medium|high|xhigh|max » (medium par défaut). Le prompt doit se suffire à lui-même : l'agent ne voit pas cette conversation.`
 
 const agents = new Map<string, Fiche | null>()
 const demandes = new Map<string, string>()
-const raccourci = /^@(astra|sol|claude|status|debug|menu|effort|lecture|ecriture|écriture)(?:\s+([\s\S]+))?$/i
+const raccourci = /^@(astra|sol|claude|status|debug|menu|effort|lecture|ecriture|écriture|raccourcis)(?:\s+([\s\S]+))?$/i
 const executions = new Map<string, Execution>()
 const servis = new Set<string>()
+const annonces = new Set<string>()
 
-import { executableLinux } from './plateforme'
+// D'où vient chaque message : seul Remote Control (« bridge ») utilise les raccourcis du menu.
+type Origine = 'composer' | 'bridge' | 'sdk' | 'unclassified'
+const ORIGINES: readonly string[] = ['composer', 'bridge', 'sdk', 'unclassified']
+const origines = new Map<string, Origine>()
+let origine: Origine | undefined
+let effortRecu = ''
+// Vrai tant que le moteur vient d'une session précédente et non d'un choix fait ici.
+let estHerite = false
+
 let cheminCodex: string | undefined
 let modePermission: string | undefined
 let images: string[] = []
@@ -82,24 +94,41 @@ let estAReproposer = false
 // Réserver ces identifiants au sélecteur pour ne pas détourner un modèle de passerelle.
 const natifs = new Map([['codex-astra', MODELE], ['codex-sol', 'gpt-6.2-sol']])
 const viaSelecteur = 'Sélectionne le modèle dans /model pour quitter le mode natif.'
+const viaMenu = 'Choisis le modèle dans le menu de Claude : il décide du moteur en Remote Control.'
 let dernierModele = ''
 const bandeaux = new Map<string, string>()
 const aide = [
   'Moteur : @astra · @sol · @claude',
-  'Effort Codex : @effort low | medium | high | xhigh',
+  'Effort Codex : @effort low | medium | high | xhigh | max',
   'Fichiers : @lecture ou @ecriture (autorise les modifications du projet pour cette session)',
+  'Remote Control : dans le menu de modèles, Opus 4.8 = Astra 6.3 et Opus 4.7 = Sol 6.2, avec l’effort du menu',
+  'Activer ou couper ces raccourcis : @raccourcis oui | non',
   'Diagnostic : @debug · État : @status',
 ].join('\n')
 const bloque = () => modePermission === 'plan' || modePermission === 'dontAsk'
 
+const raccourcisActifs = async ($: EngineInterface) => (await $.store.get('raccourcis')) !== false
+
 async function panneau($: EngineInterface, nom: string, arg: string): Promise<string> {
+  if (nom === 'raccourcis') {
+    if (arg !== 'oui' && arg !== 'non') return aide
+    await $.store.set('raccourcis', arg === 'oui')
+    if (arg === 'non' && (await read($, choix)).relais) {
+      await choisir($, { moteur: 'claude', relais: false, ecriture: false })
+    }
+    return arg === 'oui'
+      ? 'Raccourcis du menu activés : ils s’appliquent au prochain message envoyé en Remote Control.'
+      : 'Raccourcis du menu coupés : Opus 4.8 et Opus 4.7 redeviennent des modèles Claude.'
+  }
   if (nom === 'debug') {
     let interfaces = 'indisponibles'
     try { interfaces = (await $.session.surfaces()).join(', ') || 'aucune déclarée' } catch {}
     const rendu = Array.from(bandeaux, ([surface, etat]) => surface + ' (' + etat + ')')
     return [
-      'Codex 0.6.1 · mode Claude : ' + (modePermission ?? 'inconnu'),
-      'Modèle reçu du client : ' + dernierModele,
+      'Codex 0.6.2 · mode Claude : ' + (modePermission ?? 'inconnu'),
+      'Modèle reçu du client : ' + dernierModele + ' · effort ' + (effortRecu || 'non transmis'),
+      'Origine du message : ' + (origine ?? 'inconnue') + (origine === 'bridge' ? ' (Remote Control)' : ''),
+      'Raccourcis du menu en Remote Control : ' + ((await raccourcisActifs($)) ? 'activés' : 'coupés'),
       'Interfaces connectées : ' + interfaces,
       'Demandes de bandeau observées : ' + (rendu.join(', ') || 'aucune'),
       'Bandeau et raccourcis : @menu',
@@ -111,6 +140,7 @@ async function panneau($: EngineInterface, nom: string, arg: string): Promise<st
   }
   if (nom === 'effort') {
     if (!EFFORTS.includes(arg)) return aide
+    if ((await read($, choix)).relais) return 'Choisis l’effort dans le menu de Claude : il est repris tel quel.'
     await choisir($, { effort: arg })
     return 'Effort Codex : ' + arg
   }
@@ -130,12 +160,16 @@ async function choisir($: EngineInterface, partie: Partial<Choix>) {
     $.ui.invalidate('tool.offer')
   }
   await update($, choix, avant => ({ ...(avant ?? DEPART), ...partie }))
-  const { moteur, modele, effort, natif } = await read($, choix)
+  const { moteur, modele, effort, natif, relais } = await read($, choix)
 
   // Une nouvelle session reprend le dernier moteur choisi, jamais le droit d'écrire.
   $.ui.invalidate('ui.render')
-  if (!natif) await $.store.set('choix', { moteur, modele, effort })
+  if (!natif && !relais) await $.store.set('choix', { moteur, modele, effort })
 }
+
+/** Un choix fait dans le bandeau ou par commande remplace celui du menu Remote Control. */
+const choisirIci = ($: EngineInterface, partie: Partial<Choix>) =>
+  choisir($, { ...partie, relais: false })
 
 /** La session elle-même, quand la personne a choisi ChatGPT. */
 async function sessionChatGPT($: EngineInterface): Promise<Fiche | null> {
@@ -148,7 +182,13 @@ async function sessionChatGPT($: EngineInterface): Promise<Fiche | null> {
     cwd: await $.session.cwd(),
     acces: { ecriture: voulu.ecriture && !bloque(), horsGit: true },
     reglages: { modele: voulu.modele, effort: voulu.effort, texte: '' },
+    // Le menu affiche un nom de modèle Claude : la réponse dit quel moteur a vraiment servi.
+    ...(voulu.relais ? { annonce: enTete(await nomDe($, voulu.modele), voulu.effort) } : {}),
   }
+}
+
+async function nomDe($: EngineInterface, id: string) {
+  return (await read($, modeles)).find(m => m.id === id)?.nom ?? id
 }
 
 async function lignesDepuis($: EngineInterface, uuid: string | undefined): Promise<Ligne[]> {
@@ -160,8 +200,19 @@ async function lignesDepuis($: EngineInterface, uuid: string | undefined): Promi
   return 'deny' in tout ? [] : (tout as Ligne[])
 }
 
-async function trouverCodex($: EngineInterface) {
+async function trouverCodex($: EngineInterface, windows: boolean) {
   if (cheminCodex) return cheminCodex
+
+  if (!windows) {
+    // Une session SSH ou un service n'a pas toujours le PATH du terminal.
+    const { stdout } = await $.process
+      .run(['sh', '-lc', 'command -v codex || ls "$HOME/.local/bin/codex"'])
+      .catch(() => ({ stdout: '' }))
+
+    cheminCodex = stdout.split('\n').map(l => l.trim()).findLast(l => l.startsWith('/')) ?? 'codex'
+
+    return cheminCodex
+  }
 
   // Le dossier de l'application change à chaque mise à jour : on le demande à Windows.
   const { stdout } = await $.process
@@ -244,7 +295,7 @@ async function lancer(
 
   const windows = !fiche.cwd.startsWith('/')
   const { token } = await $.process.open({
-    argv: argumentsCodex(windows ? await trouverCodex($) : executableLinux, acces, demande, reprise, windows),
+    argv: argumentsCodex(await trouverCodex($, windows), acces, demande, reprise, windows),
     cwd: fiche.cwd,
   })
   const execution: Execution = {
@@ -334,7 +385,23 @@ const consommation = (modele: string, entree = 0, cache = 0, sortie = 0) => ({
   cache_creation_input_tokens: 0,
 })
 
+/** Vrai quand le menu d'un client Remote Control désigne encore ChatGPT. */
+const menuDecide = async ($: EngineInterface) =>
+  origine === 'bridge' &&
+  (await read($, choix)).relais === true &&
+  relaisDe(await $.session.model()) !== undefined
+
 export const register: Register = on => {
+  on('prompt.submit', ($, e, next) => {
+    // Une notification ou une tâche planifiée garde l'origine du dernier message de la personne.
+    if (ORIGINES.includes(e.origin.kind)) {
+      if (origines.size > 50) origines.clear()
+      origines.set(e.text, e.origin.kind as Origine)
+    }
+
+    return next(e)
+  })
+
   on('session.attach', async ($, e, next) => {
     const client = await next(e)
     $.ui.invalidate('ui.render')
@@ -347,7 +414,10 @@ export const register: Register = on => {
     if ((await $.state.get({ plugin: 'codex', key: 'choix' } as const)).version === 0) {
       const dernier = (await $.store.get('choix')) as Partial<Choix> | undefined
 
-      if (dernier) await update($, choix, () => ({ ...DEPART, ...dernier, ecriture: false }))
+      if (dernier) {
+        await update($, choix, () => ({ ...DEPART, ...dernier, ecriture: false }))
+        estHerite = true
+      }
     }
     const profil = await $.env.get('USERPROFILE')
     const dossier = profil || await $.env.get('HOME')
@@ -414,6 +484,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'chatgpt' }, async ($, e) => {
     if (natifs.has(await $.session.model())) return { text: viaSelecteur, isTextDisplayOnly: true }
+    if (await menuDecide($)) return { text: viaMenu, isTextDisplayOnly: true }
     const mots = e.args.trim().toLowerCase().split(/\s+/).filter(Boolean)
     const effort = mots.find(mot => EFFORTS.includes(mot))
     const acces = mots.find(mot => ['lecture', 'ecriture'].includes(mot))
@@ -421,7 +492,7 @@ export const register: Register = on => {
       mot => mot !== effort && mot !== acces && /^[a-z0-9][\w.-]*$/.test(mot),
     )
 
-    await choisir($, {
+    await choisirIci($, {
       moteur: 'chatgpt',
       ...(effort ? { effort } : {}),
       ...(modele ? { modele } : {}),
@@ -434,7 +505,8 @@ export const register: Register = on => {
 
   on('command.run', { command: 'claude' }, async $ => {
     if (natifs.has(await $.session.model())) return { text: viaSelecteur, isTextDisplayOnly: true }
-    await choisir($, { moteur: 'claude' })
+    if (await menuDecide($)) return { text: viaMenu, isTextDisplayOnly: true }
+    await choisirIci($, { moteur: 'claude' })
 
     return { text: 'Cette session revient à Claude.', isTextDisplayOnly: true }
   })
@@ -472,14 +544,14 @@ export const register: Register = on => {
             { value: 'chatgpt', label: 'ChatGPT' },
           ]}
           value={actuel.moteur}
-          onSelect={valeur => choisir($, { moteur: valeur === 'chatgpt' ? 'chatgpt' : 'claude' })}
+          onSelect={valeur => choisirIci($, { moteur: valeur === 'chatgpt' ? 'chatgpt' : 'claude' })}
         />}
         {estChatGPT && !actuel.natif && (
           <Select
             key="modele"
             options={options}
             value={actuel.modele}
-            onSelect={valeur => choisir($, { modele: valeur })}
+            onSelect={valeur => choisirIci($, { modele: valeur })}
           />
         )}
         {estChatGPT && (
@@ -487,7 +559,7 @@ export const register: Register = on => {
             key="effort"
             options={EFFORTS.map(effort => ({ value: effort, label: `Effort ${effort}` }))}
             value={actuel.effort}
-            onSelect={valeur => choisir($, { effort: valeur })}
+            onSelect={valeur => choisirIci($, { effort: valeur })}
           />
         )}
         {estChatGPT && (
@@ -538,6 +610,10 @@ export const register: Register = on => {
 
   on('turn.start', ($, e, next) => {
     demandes.set(e.turnId, e.text)
+    if (e.agentId === undefined) {
+      origine = origines.get(e.text) ?? origine
+      origines.delete(e.text)
+    }
 
     return next(e)
   })
@@ -548,22 +624,45 @@ export const register: Register = on => {
     const enCours = executions.get(id)?.tour === e.turnId
     // Seul le message direct du premier pas peut changer le moteur.
     if (e.agentId === undefined && e.index === 0 && !enCours) {
+      const aChange = dernierModele !== '' && dernierModele !== e.model
       dernierModele = e.model
-      const cible = natifs.get(e.model)
+      effortRecu = String(e.effort ?? '')
+      const estDistant = origine === 'bridge'
+      const natif = natifs.get(e.model)
+      const relais =
+        !natif && estDistant && (await raccourcisActifs($)) ? relaisDe(e.model) : undefined
+      const cible = natif ?? relais
       const avant = await read($, choix)
-      if (cible && (!avant.natif || avant.modele !== cible || avant.moteur !== 'chatgpt')) {
-        await choisir($, { moteur: 'chatgpt', modele: cible, natif: true })
-      } else if (!cible && avant.natif) {
-        await choisir($, { moteur: 'claude', natif: false, ecriture: false })
+      const effort = relais ? (effortEquivalent(e.effort) ?? avant.effort) : avant.effort
+      if (cible) {
+        if (
+          avant.moteur !== 'chatgpt' ||
+          avant.modele !== cible ||
+          avant.effort !== effort ||
+          !!avant.natif !== !!natif ||
+          !!avant.relais !== !!relais
+        ) {
+          await choisir($, {
+            moteur: 'chatgpt', modele: cible, effort, natif: !!natif, relais: !!relais,
+          })
+        }
+      } else if (
+        avant.natif ||
+        avant.relais ||
+        // À distance, un modèle Claude pris dans le menu veut dire Claude.
+        (estDistant && avant.moteur === 'chatgpt' && (aChange || estHerite))
+      ) {
+        await choisir($, { moteur: 'claude', natif: false, relais: false, ecriture: false })
       }
+      estHerite = false
       const commande = raccourci.exec((demandes.get(e.turnId) ?? '').trim())
       if (commande) {
         const nom = commande[1]!.toLowerCase()
         const instruction = commande[2]
         const conflit = !!cible && ['astra', 'sol', 'claude'].includes(nom) && natifs.get('codex-' + nom) !== cible
         const local = conflit || !['astra', 'sol', 'claude', 'status'].includes(nom)
-        const detail = conflit ? viaSelecteur : local
-          ? instruction && !['menu', 'effort'].includes(nom) ? aide
+        const detail = conflit ? (relais ? viaMenu : viaSelecteur) : local
+          ? instruction && !['menu', 'effort', 'raccourcis'].includes(nom) ? aide
           : await panneau($, nom.replace('é', 'e'), instruction?.trim().toLowerCase() ?? '')
           : ''
         if (!conflit && (nom === 'astra' || nom === 'sol')) {
@@ -610,6 +709,10 @@ export const register: Register = on => {
     }
     const interrompre = () => void fermer($, id)
 
+    if (id === PRINCIPALE && fiche?.annonce && !annonces.has(e.turnId)) {
+      annonces.add(e.turnId)
+      yield texte(fiche.annonce)
+    }
     next.signal.addEventListener('abort', interrompre, { once: true })
     try {
       let execution = executions.get(id)
@@ -685,7 +788,7 @@ export const register: Register = on => {
               ? consommation(modele, 0, 0, evenement.sortie)
               : consommation(modele, evenement.entree, evenement.cache, evenement.sortie)
 
-          if (!reponse) yield texte('Codex a terminé sans message final.')
+          if (!reponse || reponse === fiche?.annonce) yield texte('Codex a terminé sans message final.')
           await fermer($, id)
           yield { kind: 'stop', stopReason: 'end_turn', usage }
 
@@ -760,6 +863,7 @@ export const register: Register = on => {
     demandes.delete(e.turnId)
     const id = e.agentId ?? PRINCIPALE
     const aServi = id === PRINCIPALE && servis.delete(e.turnId)
+    if (id === PRINCIPALE) annonces.delete(e.turnId)
 
     await fermer($, id)
     if (aServi) {

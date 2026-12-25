@@ -4,6 +4,7 @@
 !/.gitattributes
 !/README.md
 !/installer-codex-debian.sh
+!/installer-codex-windows.ps1
 !/codex/
 **/.claude-plugin/types/
 **/node_modules/

@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { consigneImage, ACCES, argumentsCodex, commandeLisible, historique, lireDemande, lireLigne } from '../hooks/codex'
+import { consigneImage, ACCES, argumentsCodex, commandeLisible, effortEquivalent, enTete, historique, lireDemande, lireLigne, relaisDe } from '../hooks/codex'
 
 const ligne = (valeur: unknown) => `${JSON.stringify(valeur)}\n`
 
@@ -255,7 +255,7 @@ test('images seules, avec raccourci ou avec texte, y compris en reprise', async 
 })
 test('effort via -c pour exec et exec resume sur Windows', async () => {
   for (const fil of [undefined, 'fil']) {
-    for (const effort of ['low', 'medium', 'high', 'xhigh']) {
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
       const args = argumentsCodex('codex', ACCES.relecteur, { ...lireDemande('test'), effort }, fil)
       expect(args.includes('--effort')).toBe(false)
       const position = args.indexOf(`model_reasoning_effort="${effort}"`)
@@ -270,4 +270,149 @@ test('Debian conserve le bac à sable sans option Windows', async () => {
     expect(args.includes('sandbox_mode="read-only"')).toBe(true)
     expect(args.includes('resume')).toBe(!!fil)
   }
+})
+
+test('les anciens modèles et les efforts ont un équivalent exact', async () => {
+  expect(relaisDe('claude-opus-4-8')).toBe('gpt-6.3-astra')
+  expect(relaisDe('claude-opus-4-8[1m]')).toBe('gpt-6.3-astra')
+  expect(relaisDe('claude-opus-4-7')).toBe('gpt-6.2-sol')
+  expect(relaisDe('claude-opus-5-6')).toBe(undefined)
+  expect(relaisDe('claude-opus-4-80')).toBe(undefined)
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) expect(effortEquivalent(effort)).toBe(effort)
+  expect(effortEquivalent(undefined)).toBe(undefined)
+  expect(effortEquivalent('inconnu')).toBe(undefined)
+})
+
+test("l'annonce du moteur n'est pas renvoyée dans l'historique", async () => {
+  const lignes = [{ role: 'assistant' as const, text: enTete('GPT-6.3-Astra', 'high') + '\n\nSalut' }]
+  expect(historique(lignes, 'x')).toBe('Assistant : Salut')
+})
+
+/** Une session principale dont Codex est simulé : `tour` envoie un message depuis une origine. */
+function simuler($: any, on: any, memoire: Record<string, unknown> = {}) {
+  const vu = { claude: 0, codex: 0, argv: [] as readonly string[] }
+  let message = ''
+  let modele = ''
+  let n = 0
+  on('store.get', (_: any, e: any) => ({ value: memoire[e.key] }))
+  on('store.set', (_: any, e: any) => { memoire[e.key] = e.value; return { value: undefined } })
+  on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_: any, e: any) {
+    vu.claude++
+    return { turnId: e.turnId, index: e.index, answer: 'Claude', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  on('session.cwd', () => ({ value: '/home/test' }))
+  on('session.id', () => ({ value: 'session' }))
+  on('session.model', () => ({ value: modele }))
+  on('session.surfaces', () => ({ value: [] }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: message }] }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: 'bienvenue\n/home/test/.local/bin/codex\n', stderr: '' } }))
+  on('process.open', (_: any, e: any) => { vu.codex++; vu.argv = e.argv; return { value: { token: 'jeton' } } })
+  for (const nom of ['process.send', 'process.end', 'process.close']) on(nom, () => ({ value: undefined }))
+  on('process.read', () => ({ value: { stream: 'stdout', text:
+    ligne({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'Lu' } }) +
+    ligne({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }) } }))
+  const tour = async (origine: string, text: string, model: string, effort?: string): Promise<string> => {
+    message = text
+    modele = model
+    const turnId = 'tour' + ++n
+    await $.prompt.submit({ text, wait: false, origin: { kind: origine } })
+    await $.turn.start({ text, turnId })
+    const flux = $.turn.step({ turnId, index: 0, model, messageCount: 1, ...(effort ? { effort } : {}) })
+    for (;;) {
+      const r = await flux.next()
+      if (r.done) return r.value.answer
+    }
+  }
+  const option = (nom: string) => vu.argv[vu.argv.indexOf(nom) + 1]
+
+  return { vu, tour, option, memoire }
+}
+
+test('Remote Control : le menu de Claude choisit ChatGPT et son effort', async ($, on) => {
+  const { vu, tour, option, memoire } = simuler($, on)
+  const reponse = await tour('bridge', 'Bonjour', 'claude-opus-4-8', 'high')
+
+  expect(reponse.startsWith('**ChatGPT · ')).toBe(true)
+  expect(reponse.includes('effort high**')).toBe(true)
+  expect(reponse.endsWith('\n\nLu')).toBe(true)
+  expect(vu.argv[0]).toBe('/home/test/.local/bin/codex')
+  expect(option('--model')).toBe('gpt-6.3-astra')
+  expect(vu.argv.includes('model_reasoning_effort="high"')).toBe(true)
+  expect(vu.argv.includes('sandbox_mode="read-only"')).toBe(true)
+
+  for (const effort of ['low', 'medium', 'xhigh', 'max']) {
+    await tour('bridge', 'Encore ' + effort, 'claude-opus-4-8[1m]', effort)
+    expect(vu.argv.includes('model_reasoning_effort="' + effort + '"')).toBe(true)
+  }
+  await tour('bridge', 'Avec Sol', 'claude-opus-4-7', 'low')
+  expect(option('--model')).toBe('gpt-6.2-sol')
+  expect(vu.claude).toBe(0)
+  expect(memoire['choix']).toBe(undefined)
+
+  expect((await tour('bridge', '@status', 'claude-opus-4-8', 'max')).includes('gpt-6.3-astra · max')).toBe(true)
+  expect((await tour('bridge', '@effort low', 'claude-opus-4-8', 'max')).includes('menu')).toBe(true)
+  expect((await tour('bridge', '@claude', 'claude-opus-4-8', 'max')).includes('menu')).toBe(true)
+  expect((await tour('bridge', '@debug', 'claude-opus-4-8', 'max')).includes('bridge (Remote Control)')).toBe(true)
+  expect(vu.claude).toBe(0)
+
+  expect(await tour('bridge', 'Retour', 'claude-opus-5-6', 'high')).toBe('Claude')
+  expect(vu.claude).toBe(1)
+})
+
+test('hors Remote Control, Opus 4.8 reste Claude et le bandeau décide', async ($, on) => {
+  const { vu, tour, option } = simuler($, on)
+
+  for (const origine of ['composer', 'sdk', 'unclassified']) {
+    expect(await tour(origine, 'Bonjour ' + origine, 'claude-opus-4-8', 'high')).toBe('Claude')
+  }
+  expect(vu.codex).toBe(0)
+
+  // Le même écran après un passage par Remote Control.
+  await tour('bridge', 'À distance', 'claude-opus-4-8', 'high')
+  expect(vu.codex).toBe(1)
+  expect(await tour('composer', 'Au clavier', 'claude-opus-4-8', 'high')).toBe('Claude')
+  expect(vu.codex).toBe(1)
+
+  // Un choix du bandeau tient, avec son propre effort et sans annonce.
+  const ui = await $.ui.mount({
+    plugin: 'codex', component: 'AbovePrompt', surface: 'desktop', requestId: 'codex',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, bodyColumns: 80 },
+  } as never) as any
+  await ui.select({ key: 'moteur', value: 'chatgpt' })
+  await ui.select({ key: 'effort', value: 'low' })
+  await ui.unmount()
+  expect(await tour('composer', 'Avec le bandeau', 'claude-opus-4-8', 'max')).toBe('Lu')
+  expect(option('--model')).toBe('gpt-6.3-astra')
+  expect(vu.argv.includes('model_reasoning_effort="low"')).toBe(true)
+})
+
+test('une notification garde le moteur choisi à distance', async ($, on) => {
+  const { vu, tour } = simuler($, on)
+
+  await tour('bridge', 'Lance', 'claude-opus-4-8', 'high')
+  await tour('task-notification', 'Tâche finie', 'claude-opus-4-8', 'high')
+  expect(vu.codex).toBe(2)
+  expect(vu.claude).toBe(0)
+})
+
+test('@raccourcis non rend Opus 4.8 à Claude, et le choix est gardé', async ($, on) => {
+  const { vu, tour, memoire } = simuler($, on)
+
+  expect((await tour('bridge', '@raccourcis non', 'claude-opus-4-8', 'high')).startsWith('Moteur actif : Claude.')).toBe(true)
+  expect(memoire['raccourcis']).toBe(false)
+  expect(await tour('bridge', 'Bonjour', 'claude-opus-4-8', 'high')).toBe('Claude')
+  await tour('bridge', '@raccourcis oui', 'claude-opus-4-8', 'high')
+  expect((await tour('bridge', 'Bonjour encore', 'claude-opus-4-8', 'high')).endsWith('Lu')).toBe(true)
+  expect(vu.claude).toBe(1)
+})
+
+test('à distance, @astra tient jusqu’au prochain changement dans le menu', async ($, on) => {
+  const { vu, tour } = simuler($, on)
+
+  await tour('bridge', '@astra', 'claude-opus-5-6', 'high')
+  expect(await tour('bridge', 'Bonjour', 'claude-opus-5-6', 'high')).toBe('Lu')
+  expect(await tour('bridge', 'Et maintenant', 'claude-sonnet-5-6', 'high')).toBe('Claude')
+  expect(vu.codex).toBe(1)
 })

@@ -1,6 +1,21 @@
 # Codex in Claude
 
-[Codex in Claude sur GitHub](https://github.com/corintheg/codex-in-claude) permet de basculer une session Claude Code vers Codex sur Windows et Debian. La version 0.6.1 utilise un bandeau lorsque le client le demande. En Remote Control, utilise les raccourcis si le bandeau est absent.
+[Codex in Claude sur GitHub](https://github.com/corintheg/codex-in-claude) permet de basculer une session Claude Code vers Codex sur Windows et Debian. Le moteur se choisit de deux façons :
+
+- **Session locale, terminal ou SSH** : dans le bandeau au-dessus de la zone de saisie (moteur, modèle, effort, droits).
+- **Remote Control** : Claude Desktop et le téléphone n’affichent pas ce bandeau. Le menu de modèles de Claude sert donc de sélecteur.
+
+## Remote Control
+
+| Modèle choisi dans le menu | Moteur utilisé |
+|---|---|
+| Opus 4.8 | ChatGPT · GPT-6.3-Astra |
+| Opus 4.7 | ChatGPT · GPT-6.2-Sol |
+| Tout autre modèle | Claude |
+
+L’effort du menu est repris au même niveau : low, medium, high, xhigh, max. S’il n’est pas transmis, le dernier effort réglé est conservé. Chaque réponse commence par le moteur réel, par exemple `ChatGPT · GPT-6.3-Astra · effort high`.
+
+Choisir Opus 4.8 ou 4.7 à distance envoie donc la conversation à OpenAI. Cette correspondance ne s’applique qu’aux messages venus de Remote Control : au clavier, en local et en SSH, ces modèles restent Claude. `@raccourcis non` la coupe sur la machine, `@raccourcis oui` la rétablit. Codex démarre en lecture seule ; `@ecriture` l’autorise à modifier le projet.
 
 ## Installation depuis GitHub
 
@@ -24,25 +39,19 @@ Sur chaque machine, dans une session interactive Claude Code, ouvre `/plugin`, p
 
 Pour une mise à jour manuelle de la copie GitHub, lance `claude plugin marketplace update corintheg-plugins` puis `claude plugin update codex@corintheg-plugins`. À chaque publication, augmente la version dans les deux manifestes et valide le catalogue avec `claude plugin validate .` puis le plugin avec `claude plugin test codex`.
 
-## Installation autonome
+## Script Debian et ZIP Windows
 
-Le ZIP Windows et `bash installer-codex-debian.sh` restent disponibles indépendamment de GitHub. Le script conserve le chemin 0.4.0 de la première installation, teste la nouvelle copie puis sauvegarde la précédente. Ces installations ne suivent pas la marketplace GitHub.
+`bash installer-codex-debian.sh` installe ou met à jour la copie GitHub, désactive les anciennes copies nommées codex et vérifie la version. Le ZIP Windows contient le seul dossier du plugin, à importer dans Claude Desktop si la marketplace n’est pas utilisée.
 
-## Essai du sélecteur natif en 0.6.1
+## Lignes ChatGPT dans le terminal
 
-Depuis un projet sur la VM, lance `bash ~/installer-codex-debian.sh --test-selecteur`. Cette option utilise une copie temporaire du plugin et un fichier de réglages limité à la session. Elle ne modifie pas la marketplace installée. Laisse ce terminal ouvert.
-
-Dans la session « Test sélecteur 0.6.1 », vérifie avec `@debug` que le plugin actif est bien la version 0.6.1. Compare le menu Desktop à la liste affichée par `/model` dans le terminal. Les deux nouvelles lignes sont « ChatGPT · Astra 6.3 » et « ChatGPT · Sol 6.2 ». La disponibilité dans Desktop dépend du client. Si Desktop ne propose pas ces lignes, sélectionne Astra dans le terminal et envoie `@status` depuis Desktop pour vérifier la transmission.
-
-Quand une ligne ChatGPT est active, utilise le sélecteur pour changer de modèle ou revenir à Claude. Le routage est appliqué au premier message après le changement. Les commandes historiques restent disponibles quand un modèle Claude est sélectionné. Ne charge pas les alias `codex-astra` et `codex-sol` sans le plugin 0.6.1.
-
-Pour un test depuis un clone contenant cette version, la commande équivalente est `claude --settings ./model-picker.json --plugin-dir ./codex --remote-control "Test sélecteur 0.6.1"`. Sans ces réglages, une mise à jour du plugin seule n’ajoute pas de lignes dans le sélecteur.
+`claude --settings ./model-picker.json` ajoute « ChatGPT · Astra 6.3 » et « ChatGPT · Sol 6.2 » à `/model` dans le terminal. Claude Desktop ignore ce réglage. Ne charge pas les alias `codex-astra` et `codex-sol` sans le plugin.
 
 ## Utilisation
 
 Le bandeau apparaît sur les clients qui le demandent. `@menu` demande son rafraîchissement et affiche les raccourcis sans dialogue. `@debug` liste les interfaces et les demandes de rendu observées.
 
-Utilise `@astra`, `@sol` ou `@claude` pour changer de moteur et `@status` pour vérifier le choix. `@effort high` règle la réflexion. `@ecriture` autorise Codex à modifier le projet sans confirmation par fichier pour cette session. `@lecture` rétablit la lecture seule.
+Utilise `@astra`, `@sol` ou `@claude` pour changer de moteur et `@status` pour vérifier le choix. `@effort high` règle la réflexion hors du menu Remote Control. `@ecriture` autorise Codex à modifier le projet sans confirmation par fichier pour cette session. `@lecture` rétablit la lecture seule.
 
 ## Confidentialité
 

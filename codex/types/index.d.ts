@@ -4,6 +4,8 @@ export type Choix = {
   effort: string
   ecriture: boolean
   natif?: boolean
+  /** Choisi dans le menu de modèles d'un client Remote Control. */
+  relais?: boolean
 }
 
 export type Modele = { id: string; nom: string }
