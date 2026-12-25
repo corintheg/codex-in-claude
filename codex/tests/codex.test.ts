@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { consigneImage, ACCES, argumentsCodex, commandeLisible, effortEquivalent, enTete, historique, lireDemande, lireLigne, relaisDe } from '../hooks/codex'
+import { consigne, consigneImage, ACCES, argumentsCodex, commandeLisible, effortEquivalent, enTete, historique, lireDemande, lireLigne, relaisDe } from '../hooks/codex'
 
 const ligne = (valeur: unknown) => `${JSON.stringify(valeur)}\n`
 
@@ -242,11 +242,11 @@ test('raccourcis texte dans la session principale', async ($, on) => {
 
 test('images seules, avec raccourci ou avec texte, y compris en reprise', async () => {
   const images = ['C:\capture 1.png', 'C:\capture 2.png']
-  const texte = consigneImage('', images)
+  const texte = consigneImage('', images.length)
   expect(texte.includes('Analyse')).toBe(true)
-  expect(consigneImage('@astra', images)).toBe(texte)
-  expect(consigneImage('Lis ceci', images)).toBe('Lis ceci')
-  expect(consigneImage('', [])).toBe('')
+  expect(consigneImage('@astra', images.length)).toBe(texte)
+  expect(consigneImage('Lis ceci', images.length)).toBe('Lis ceci')
+  expect(consigneImage('', 0)).toBe('')
   for (const fil of [undefined, 'fil']) {
     const args = argumentsCodex('codex', { ...ACCES.relecteur, images }, lireDemande(texte), fil)
     const debut = args.indexOf('--image')
@@ -290,7 +290,8 @@ test("l'annonce du moteur n'est pas renvoyée dans l'historique", async () => {
 
 /** Une session principale dont Codex est simulé : `tour` envoie un message depuis une origine. */
 function simuler($: any, on: any, memoire: Record<string, unknown> = {}) {
-  const vu = { claude: 0, codex: 0, argv: [] as readonly string[] }
+  const vu = { claude: 0, codex: 0, argv: [] as readonly string[], envoye: '' }
+  const sorties: string[] = []
   let message = ''
   let modele = ''
   let n = 0
@@ -309,8 +310,10 @@ function simuler($: any, on: any, memoire: Record<string, unknown> = {}) {
   on('session.messages', () => ({ value: [{ role: 'user', text: message }] }))
   on('process.run', () => ({ value: { exitCode: 0, stdout: 'bienvenue\n/home/test/.local/bin/codex\n', stderr: '' } }))
   on('process.open', (_: any, e: any) => { vu.codex++; vu.argv = e.argv; return { value: { token: 'jeton' } } })
-  for (const nom of ['process.send', 'process.end', 'process.close']) on(nom, () => ({ value: undefined }))
-  on('process.read', () => ({ value: { stream: 'stdout', text:
+  on('process.send', (_: any, e: any) => { vu.envoye = e.text; return { value: undefined } })
+  on('classic.UserPromptSubmit', () => ({}))
+  for (const nom of ['process.end', 'process.close']) on(nom, () => ({ value: undefined }))
+  on('process.read', () => ({ value: { stream: 'stdout', text: sorties.shift() ??
     ligne({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'Lu' } }) +
     ligne({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }) } }))
   const tour = async (origine: string, text: string, model: string, effort?: string): Promise<string> => {
@@ -327,7 +330,7 @@ function simuler($: any, on: any, memoire: Record<string, unknown> = {}) {
   }
   const option = (nom: string) => vu.argv[vu.argv.indexOf(nom) + 1]
 
-  return { vu, tour, option, memoire }
+  return { vu, tour, option, memoire, sorties }
 }
 
 test('Remote Control : le menu de Claude choisit ChatGPT et son effort', async ($, on) => {
@@ -415,4 +418,80 @@ test('à distance, @astra tient jusqu’au prochain changement dans le menu', as
   expect(await tour('bridge', 'Bonjour', 'claude-opus-5-6', 'high')).toBe('Lu')
   expect(await tour('bridge', 'Et maintenant', 'claude-sonnet-5-6', 'high')).toBe('Claude')
   expect(vu.codex).toBe(1)
+})
+
+const PNG = { type: 'image', mediaType: 'image/png', id: 'media_1' }
+
+/** Envoie une image comme le moteur : `copie` est le fichier enregistré par Claude Code, s'il existe. */
+async function envoyerImage($: any, text: string, copie?: string, turnId?: string) {
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'bridge' }, attachments: [PNG], ...(turnId ? { turnId } : {}) })
+  await $.classic.UserPromptSubmit({
+    hook_event_name: 'UserPromptSubmit', prompt: text,
+    attachments: [{ type: 'image', media_type: 'image/png', ...(copie ? { file_path: copie } : {}) }],
+  })
+}
+
+async function etape($: any, turnId: string, index = 0) {
+  const flux = $.turn.step({ turnId, index, model: 'claude-opus-4-8', messageCount: 1, effort: 'high' })
+  for (;;) {
+    const r = await flux.next()
+    if (r.done) return r.value
+  }
+}
+
+test("une notification n'efface pas l'image d'un message en attente", async ($, on) => {
+  const { vu, option } = simuler($, on)
+
+  await envoyerImage($, '', '/home/test/capture.png')
+  await $.prompt.submit({ text: 'Tâche finie', wait: false, origin: { kind: 'task-notification' }, turnId: 'autre' } as never)
+  await $.classic.UserPromptSubmit({ hook_event_name: 'UserPromptSubmit', prompt: 'Tâche finie' } as never)
+  await $.turn.start({ text: '', turnId: 'image' })
+  expect((await etape($, 'image')).answer.endsWith('Lu')).toBe(true)
+  expect(option('--image')).toBe('/home/test/capture.png')
+  expect(vu.envoye.includes('Analyse les images jointes')).toBe(true)
+})
+
+test("une image illisible est signalée au lieu d'être ignorée", async ($, on) => {
+  const { vu, tour } = simuler($, on)
+
+  await envoyerImage($, 'Que vois-tu ?')
+  await $.turn.start({ text: 'Que vois-tu ?', turnId: 'image' })
+  const { answer } = await etape($, 'image')
+
+  expect(answer.includes('image illisible')).toBe(true)
+  expect(answer.includes('la demande est vide')).toBe(false)
+  expect(vu.codex).toBe(0)
+  expect((await tour('bridge', '@debug', 'claude-opus-4-8', 'high')).includes('Dernières images reçues : illisible')).toBe(true)
+})
+
+test('un message envoyé pendant le travail de Codex lui est transmis une seule fois', async ($, on) => {
+  const { vu, sorties, option } = simuler($, on)
+  const action = { id: 'c1', type: 'command_execution', command: 'ls' }
+  const livrer = (text: string) => $.session.append({
+    door: 'delivery', uuid: 'u-' + text, origin: { kind: 'unclassified' },
+    message: { type: 'attachment', name: 'queued_command', role: 'user', content: [{ type: 'text', text: 'Nouveau message :\n' + text }] },
+  } as never)
+
+  sorties.push(ligne({ type: 'item.started', item: action }) + ligne({ type: 'item.completed', item: { ...action, status: 'completed' } }))
+  await $.prompt.submit({ text: 'Premier', wait: false, origin: { kind: 'bridge' } } as never)
+  await $.turn.start({ text: 'Premier', turnId: 't' })
+  expect((await etape($, 't')).stopReason).toBe('tool_use')
+
+  await $.prompt.submit({ text: 'Ajoute "ceci"', wait: false, origin: { kind: 'bridge' }, turnId: 't' } as never)
+  await livrer('Ajoute "ceci"')
+  await envoyerImage($, '', '/home/test/ajout.png', 't')
+  await livrer('')
+  // Celui-ci attend le tour suivant : il ne doit pas partir maintenant.
+  await $.prompt.submit({ text: 'Plus tard', wait: true, origin: { kind: 'bridge' }, turnId: 't' } as never)
+
+  expect((await etape($, 't', 1)).stopReason).toBe('end_turn')
+  expect(vu.codex).toBe(2)
+  expect(vu.envoye.endsWith('Ajoute "ceci"')).toBe(true)
+  expect(vu.envoye.includes('Plus tard')).toBe(false)
+  expect(option('--image')).toBe('/home/test/ajout.png')
+})
+
+test("la consigne d'écriture fonctionne aussi sans bandeau", async () => {
+  expect(consigne('session', 'x', false).includes('@ecriture')).toBe(true)
+  expect(consigne('session', 'x', false).includes('au-dessus')).toBe(false)
 })

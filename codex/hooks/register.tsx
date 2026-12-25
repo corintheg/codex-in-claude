@@ -36,6 +36,7 @@ type Fin = { sortie: string; echec: boolean }
 type Execution = {
   tour: string
   jeton: Awaited<ReturnType<EngineInterface['process']['open']>>['token']
+  temporaires: string[]
   demande: Demande
   tampon: string
   erreurs: string
@@ -45,6 +46,20 @@ type Execution = {
   finies: Map<string, Fin>
   estFinie: boolean
   lu: string | undefined
+}
+
+/** Une image jointe : la copie faite par Claude Code, sinon ses octets, sinon la raison de l'échec. */
+type ImageRecue = { chemin?: string; base64?: string; type?: string; erreur?: string }
+
+/** Un message de la personne ou du moteur, de son envoi jusqu'au tour qui le traite. */
+type Envoi = {
+  texte: string
+  origine: Origine | undefined
+  images: ImageRecue[]
+  /** Le tour déjà en cours à l'envoi. */
+  tour: string | undefined
+  /** Vrai quand le message a rejoint ce tour au lieu d'en ouvrir un autre. */
+  estLivre: boolean
 }
 
 type Fiche = { role: Role; cwd: string; acces: Acces; reglages?: Demande; annonce?: string }
@@ -80,7 +95,9 @@ const annonces = new Set<string>()
 // D'où vient chaque message : seul Remote Control (« bridge ») utilise les raccourcis du menu.
 type Origine = 'composer' | 'bridge' | 'sdk' | 'unclassified'
 const ORIGINES: readonly string[] = ['composer', 'bridge', 'sdk', 'unclassified']
-const origines = new Map<string, Origine>()
+let envois: Envoi[] = []
+const imagesDuTour = new Map<string, ImageRecue[]>()
+let dernieresImages: ImageRecue[] = []
 let origine: Origine | undefined
 let effortRecu = ''
 // Vrai tant que le moteur vient d'une session précédente et non d'un choix fait ici.
@@ -88,7 +105,6 @@ let estHerite = false
 
 let cheminCodex: string | undefined
 let modePermission: string | undefined
-let images: string[] = []
 let estAReproposer = false
 
 // Réserver ces identifiants au sélecteur pour ne pas détourner un modèle de passerelle.
@@ -106,6 +122,94 @@ const aide = [
   'Diagnostic : @debug · État : @status',
 ].join('\n')
 const bloque = () => modePermission === 'plan' || modePermission === 'dontAsk'
+
+const decrireImages = (images: readonly ImageRecue[]) =>
+  images
+    .map(image =>
+      image.chemin
+        ? 'copie de Claude Code'
+        : image.base64
+          ? 'récupérée par le plugin'
+          : `illisible (${image.erreur ?? 'raison inconnue'})`,
+    )
+    .join(', ')
+
+/** Lit les images pendant l'envoi : ensuite, le moteur ne donne plus leurs octets. */
+async function lireImages(
+  $: EngineInterface,
+  pieces: readonly { type: string; id?: string }[],
+): Promise<ImageRecue[]> {
+  const images: ImageRecue[] = []
+
+  for (const { type, id } of pieces) {
+    if (type !== 'image') continue
+    const image: ImageRecue = {}
+
+    images.push(image)
+    try {
+      let offset: number | undefined = 0
+      let base64 = ''
+
+      while (id && offset !== undefined) {
+        const lu = await $.prompt.media({ id, offset })
+
+        if (lu.base64 === undefined) throw new Error(lu.deny ?? lu.unreadable)
+        base64 += lu.base64
+        image.type = lu.mediaType
+        offset = lu.next
+      }
+      if (base64) image.base64 = base64
+    } catch (erreur) {
+      image.erreur = erreur instanceof Error ? erreur.message : String(erreur)
+    }
+  }
+
+  return images
+}
+
+/** Donne à Codex un fichier par image ; ceux créés ici sont à supprimer après usage. */
+async function fichiersImages($: EngineInterface, images: readonly ImageRecue[]) {
+  const chemins: string[] = []
+  const temporaires: string[] = []
+  const erreurs: string[] = []
+
+  for (const image of images) {
+    if (image.chemin) {
+      chemins.push(image.chemin)
+      continue
+    }
+    if (!image.base64) {
+      erreurs.push(image.erreur ?? 'raison inconnue')
+      continue
+    }
+    const dossier = (await $.env.get('TEMP')) || (await $.env.get('TMPDIR')) || '/tmp'
+    const extension = /^image\/(\w+)/.exec(image.type ?? '')?.[1] ?? 'png'
+    const chemin = `${dossier}/codex-in-claude-${crypto.randomUUID()}.${extension}`
+
+    try {
+      await $.fs.write(chemin, { base64: image.base64 })
+      chemins.push(chemin)
+      temporaires.push(chemin)
+    } catch (erreur) {
+      erreurs.push(erreur instanceof Error ? erreur.message : String(erreur))
+    }
+  }
+
+  return { chemins, temporaires, erreurs }
+}
+
+async function supprimer($: EngineInterface, chemins: readonly string[]) {
+  for (const chemin of chemins) await $.fs.remove(chemin).catch(() => undefined)
+}
+
+/** Les messages arrivés pendant ce tour, que Codex n'a pas encore lus. */
+function prendreLivres(tour: string) {
+  const livres = envois.filter(envoi => envoi.estLivre && envoi.tour === tour)
+
+  envois = envois.filter(envoi => !livres.includes(envoi))
+
+  return livres
+}
 
 const raccourcisActifs = async ($: EngineInterface) => (await $.store.get('raccourcis')) !== false
 
@@ -125,10 +229,11 @@ async function panneau($: EngineInterface, nom: string, arg: string): Promise<st
     try { interfaces = (await $.session.surfaces()).join(', ') || 'aucune déclarée' } catch {}
     const rendu = Array.from(bandeaux, ([surface, etat]) => surface + ' (' + etat + ')')
     return [
-      'Codex 0.6.2 · mode Claude : ' + (modePermission ?? 'inconnu'),
+      'Codex 0.6.3 · mode Claude : ' + (modePermission ?? 'inconnu'),
       'Modèle reçu du client : ' + dernierModele + ' · effort ' + (effortRecu || 'non transmis'),
       'Origine du message : ' + (origine ?? 'inconnue') + (origine === 'bridge' ? ' (Remote Control)' : ''),
       'Raccourcis du menu en Remote Control : ' + ((await raccourcisActifs($)) ? 'activés' : 'coupés'),
+      'Dernières images reçues : ' + (decrireImages(dernieresImages) || 'aucune'),
       'Interfaces connectées : ' + interfaces,
       'Demandes de bandeau observées : ' + (rendu.join(', ') || 'aucune'),
       'Bandeau et raccourcis : @menu',
@@ -256,6 +361,7 @@ async function fermer($: EngineInterface, id: string) {
   if (!execution.estFinie) {
     await $.process.close({ token: execution.jeton }).catch(() => undefined)
   }
+  await supprimer($, execution.temporaires)
 }
 
 async function lancer(
@@ -263,7 +369,7 @@ async function lancer(
   id: string,
   tour: string,
   fiche: Fiche,
-  suite?: { texte: string; lu: string | undefined },
+  suite?: { texte: string; lu: string | undefined; images: ImageRecue[] },
 ) {
   const brut = suite?.texte ?? demandes.get(tour) ?? ''
   const demande = fiche.reglages ? { ...fiche.reglages, texte: brut.trim() } : lireDemande(brut)
@@ -275,32 +381,48 @@ async function lancer(
   const garde = (await $.store.get(cle)) as string | { fil: string; lu?: string } | undefined
   const reprise = typeof garde === 'string' ? garde : garde?.fil
   let lu = suite?.lu
+  const recues = suite?.images ?? (id === PRINCIPALE ? (imagesDuTour.get(tour) ?? []) : [])
 
   if (id === PRINCIPALE && !suite) {
     const lignes = await lignesDepuis($, typeof garde === 'object' ? garde.lu : undefined)
 
     lu = lignes.at(-1)?.uuid ?? (typeof garde === 'object' ? garde.lu : undefined)
-    if (!images.length) demande.texte = demande.texte || sansRappels(lignes.findLast(l => l.role === 'user')?.text ?? '')
+    if (!recues.length) demande.texte = demande.texte || sansRappels(lignes.findLast(l => l.role === 'user')?.text ?? '')
     const original = demande.texte
-    demande.texte = consigneImage(original, images)
+    demande.texte = consigneImage(original, recues.length)
     if (demande.texte) {
       const contexte = historique(lignes, original)
       const instruction = raccourci.exec(demande.texte)?.[2] ?? demande.texte
       demande.texte = avecHistorique(contexte, instruction)
     }
-    acces.images = images
-    images = []
+  } else if (suite) {
+    demande.texte = consigneImage(demande.texte, recues.length)
   }
   if (!demande.texte) throw new Error('la demande est vide')
 
+  const { chemins, temporaires, erreurs } = await fichiersImages($, recues)
+
+  if (erreurs.length > 0) {
+    // Mieux vaut le dire que laisser ChatGPT répondre sans avoir vu l'image.
+    await supprimer($, temporaires)
+    throw new Error(`image illisible, renvoie-la (${erreurs.join(' ; ')})`)
+  }
+  acces.images = chemins
+
   const windows = !fiche.cwd.startsWith('/')
-  const { token } = await $.process.open({
-    argv: argumentsCodex(await trouverCodex($, windows), acces, demande, reprise, windows),
-    cwd: fiche.cwd,
-  })
+  const { token } = await $.process
+    .open({
+      argv: argumentsCodex(await trouverCodex($, windows), acces, demande, reprise, windows),
+      cwd: fiche.cwd,
+    })
+    .catch(async erreur => {
+      await supprimer($, temporaires)
+      throw erreur
+    })
   const execution: Execution = {
     tour,
     jeton: token,
+    temporaires,
     demande,
     tampon: '',
     erreurs: '',
@@ -392,11 +514,38 @@ const menuDecide = async ($: EngineInterface) =>
   relaisDe(await $.session.model()) !== undefined
 
 export const register: Register = on => {
-  on('prompt.submit', ($, e, next) => {
-    // Une notification ou une tâche planifiée garde l'origine du dernier message de la personne.
-    if (ORIGINES.includes(e.origin.kind)) {
-      if (origines.size > 50) origines.clear()
-      origines.set(e.text, e.origin.kind as Origine)
+  on('prompt.submit', async ($, e, next) => {
+    const envoi: Envoi = {
+      texte: e.text,
+      // Une notification ou une tâche planifiée garde l'origine du dernier message de la personne.
+      origine: ORIGINES.includes(e.origin.kind) ? (e.origin.kind as Origine) : undefined,
+      images: await lireImages($, e.attachments ?? []),
+      tour: e.turnId,
+      estLivre: false,
+    }
+
+    // Sans tour en cours, un ancien envoi resté là n'a jamais ouvert de tour.
+    if (e.turnId === undefined) envois = envois.filter(ancien => ancien.tour !== undefined)
+    envois = [...envois.slice(-49), envoi]
+    if (envoi.images.length > 0) dernieresImages = envoi.images
+    const entre = await next(e)
+
+    if (entre.drop !== undefined) envois = envois.filter(autre => autre !== envoi)
+
+    return entre
+  })
+
+  // Un message envoyé pendant un tour peut le rejoindre : la conversation relue ne le montre pas.
+  on('session.append', { door: 'delivery' }, ($, e, next) => {
+    if (e.agentId === undefined) {
+      const contenu = JSON.stringify(e.message)
+      const enAttente = envois.filter(envoi => envoi.tour !== undefined && !envoi.estLivre)
+      const envoi =
+        enAttente.find(
+          ({ texte }) => texte !== '' && contenu.includes(JSON.stringify(texte).slice(1, -1)),
+        ) ?? enAttente.find(({ texte }) => texte === '')
+
+      if (envoi) envoi.estLivre = true
     }
 
     return next(e)
@@ -513,9 +662,13 @@ export const register: Register = on => {
 
   on('classic.UserPromptSubmit', ($, e, next) => {
     modePermission = e.permission_mode
-    images = (e.attachments ?? []).flatMap(piece =>
-      piece.type === 'image' && piece.file_path ? [piece.file_path] : [],
-    )
+    const copies = (e.attachments ?? []).filter(piece => piece.type === 'image')
+    const envoi = copies.length > 0 ? envois.findLast(autre => autre.texte === e.prompt) : undefined
+
+    copies.forEach((copie, rang) => {
+      // Sans copie sur le disque, les octets lus à l'envoi prennent le relais.
+      if (envoi && copie.file_path) envoi.images[rang] = { chemin: copie.file_path }
+    })
 
     return next(e)
   })
@@ -611,8 +764,13 @@ export const register: Register = on => {
   on('turn.start', ($, e, next) => {
     demandes.set(e.turnId, e.text)
     if (e.agentId === undefined) {
-      origine = origines.get(e.text) ?? origine
-      origines.delete(e.text)
+      const envoi = envois.find(autre => !autre.estLivre && autre.texte === e.text)
+      // Un texte réécrit en route ne se retrouve pas, mais ses images restent à transmettre.
+      const pris = envoi ? [envoi] : e.text ? envois.filter(autre => autre.images.length > 0 && !autre.estLivre) : []
+
+      origine = envoi?.origine ?? origine
+      imagesDuTour.set(e.turnId, pris.flatMap(autre => autre.images))
+      envois = envois.filter(autre => !pris.includes(autre))
     }
 
     return next(e)
@@ -670,7 +828,7 @@ export const register: Register = on => {
         } else if (!conflit && nom === 'claude') {
           await choisir($, { moteur: 'claude' })
         }
-        if (local || (!instruction && (!images.length || nom === 'claude')) || nom === 'status') {
+        if (local || (!instruction && (!imagesDuTour.get(e.turnId)?.length || nom === 'claude')) || nom === 'status') {
           const actif = await read($, choix)
           const acces = actif.ecriture && !bloque() ? 'peut modifier' : 'lecture seule'
           const etat = nom === 'status' && instruction
@@ -678,7 +836,6 @@ export const register: Register = on => {
             : actif.moteur === 'claude' ? 'Moteur actif : Claude.'
             : `Moteur actif : ChatGPT · ${actif.modele} · ${actif.effort} · ${acces}.`
           const answer = detail ? etat + '\n\n' + detail : etat
-          images = []
           const usage = consommation('codex-local')
           yield { kind: 'text', index: 0, text: answer }
           yield { kind: 'stop', stopReason: 'end_turn', usage }
@@ -769,16 +926,24 @@ export const register: Register = on => {
           if (id === PRINCIPALE && fiche) {
             // Un message envoyé pendant le travail a rejoint la conversation : ChatGPT doit le lire.
             const lignes = await lignesDepuis($, execution.lu)
-            const ajouts = lignes
-              .filter(ligne => ligne.role === 'user')
+            const livres = prendreLivres(e.turnId)
+            const textes = livres.map(envoi => envoi.texte.trim()).filter(Boolean)
+            const relus = lignes
+              .filter(ligne => execution!.lu !== undefined && ligne.role === 'user')
               .map(ligne => sansRappels(ligne.text))
-              .filter(Boolean)
+              .filter(texte => texte && !textes.includes(texte))
+            const ajouts = [...relus, ...textes]
+            const images = livres.flatMap(envoi => envoi.images)
 
-            if (execution.lu !== undefined && ajouts.length > 0) {
+            if (ajouts.length > 0 || images.length > 0) {
               const lu = lignes.at(-1)?.uuid ?? execution.lu
 
               await fermer($, id)
-              execution = await lancer($, id, e.turnId, fiche, { texte: ajouts.join('\n\n'), lu })
+              execution = await lancer($, id, e.turnId, fiche, {
+                texte: ajouts.join('\n\n'),
+                lu,
+                images,
+              })
               continue
             }
           }
@@ -863,7 +1028,11 @@ export const register: Register = on => {
     demandes.delete(e.turnId)
     const id = e.agentId ?? PRINCIPALE
     const aServi = id === PRINCIPALE && servis.delete(e.turnId)
-    if (id === PRINCIPALE) annonces.delete(e.turnId)
+    if (id === PRINCIPALE) {
+      annonces.delete(e.turnId)
+      imagesDuTour.delete(e.turnId)
+      prendreLivres(e.turnId)
+    }
 
     await fermer($, id)
     if (aServi) {

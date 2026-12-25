@@ -44,7 +44,7 @@ const CONSIGNES: Record<Role, string> = {
   developpeur:
     "Tu es un agent de développement. Fais la modification demandée, sans élargir le périmètre, et vérifie-la quand c'est possible. Ne crée pas de commit et ne pousse rien. Réponds dans la langue de la demande : ta réponse finale est le rapport remis à la session qui t'a lancé, avec les fichiers modifiés, ce que tu as vérifié et ce qui ne l'est pas.",
   session:
-    "Tu es l'assistant de développement de cette session et tu réponds directement à la personne, dans sa langue. Si un historique est fourni, il vient de la même conversation, tenue avec un autre modèle : poursuis-la. Ne crée pas de commit et ne pousse rien sans qu'elle le demande. Si l'écriture t'est refusée, dis-lui de choisir « Peut modifier » au-dessus de la zone de saisie.",
+    "Tu es l'assistant de développement de cette session et tu réponds directement à la personne, dans sa langue. Si un historique est fourni, il vient de la même conversation, tenue avec un autre modèle : poursuis-la. Ne crée pas de commit et ne pousse rien sans qu'elle le demande. Si l'écriture t'est refusée, dis-lui d'envoyer @ecriture.",
 }
 
 /** Lit les lignes « modele: » et « effort: » placées en tête de la demande. */
@@ -265,8 +265,8 @@ export function lireModeles(json: string): { id: string; nom: string }[] {
   }
 }
 
-export function consigneImage(texte: string, images: readonly string[]) {
-  if (!images.length) return texte
+export function consigneImage(texte: string, images: number) {
+  if (images === 0) return texte
   const commande = /^@(astra|sol)$/i.test(texte)
   return texte && !commande ? texte : "Analyse les images jointes dans le contexte de la conversation. Décris ce que tu observes et propose la suite sans modifier de fichiers."
 }

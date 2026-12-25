@@ -35,13 +35,43 @@ claude plugin list
 
 ## Mises à jour automatiques
 
-Sur chaque machine, dans une session interactive Claude Code, ouvre `/plugin`, puis Marketplaces → corintheg-plugins et active les mises à jour automatiques. Utilise `/reload-plugins` si disponible ou ouvre une nouvelle session. Vérifie la version avec `@debug`. Les mises à jour automatiques exécutent du code publié sur le dépôt. Réserve les droits de publication aux personnes de confiance.
+Sur chaque machine, dans une session interactive Claude Code, ouvre `/plugin`, puis Marketplaces → corintheg-plugins et active les mises à jour automatiques. La mise à jour se fait dans une session interactive, jusqu’à dix minutes après le premier message. Utilise ensuite `/reload-plugins` ou ouvre une nouvelle session, puis vérifie la version avec `@debug`. Les mises à jour automatiques exécutent du code publié sur le dépôt. Réserve les droits de publication aux personnes de confiance.
 
 Pour une mise à jour manuelle de la copie GitHub, lance `claude plugin marketplace update corintheg-plugins` puis `claude plugin update codex@corintheg-plugins`. À chaque publication, augmente la version dans les deux manifestes et valide le catalogue avec `claude plugin validate .` puis le plugin avec `claude plugin test codex`.
 
-## Script Debian et ZIP Windows
+### Avec un service Remote Control
 
-`bash installer-codex-debian.sh` installe ou met à jour la copie GitHub, désactive les anciennes copies nommées codex et vérifie la version. Le ZIP Windows contient le seul dossier du plugin, à importer dans Claude Desktop si la marketplace n’est pas utilisée.
+Les sessions ouvertes par un service `claude remote-control` ne sont pas interactives : n’y compte pas sur la mise à jour automatique. Sur Debian, une minuterie systemd de l’utilisateur peut s’en charger. Crée `~/.config/systemd/user/maj-plugin-codex.service` :
+
+```ini
+[Unit]
+Description=Met à jour le plugin codex@corintheg-plugins depuis GitHub
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude plugin marketplace update corintheg-plugins
+ExecStart=%h/.local/bin/claude plugin update codex@corintheg-plugins
+```
+
+Puis `~/.config/systemd/user/maj-plugin-codex.timer` :
+
+```ini
+[Unit]
+Description=Mise à jour du plugin codex chaque nuit à 5 h
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Active-la avec `systemctl --user daemon-reload` puis `systemctl --user enable --now maj-plugin-codex.timer`. Les nouvelles sessions prennent la nouvelle version, celles déjà ouvertes gardent l’ancienne.
+
+## Scripts d’installation
+
+`installer-codex-debian.sh` et `installer-codex-windows.ps1` installent la copie GitHub sur une nouvelle machine. Ils ne sont pas nécessaires pour les mises à jour.
 
 ## Lignes ChatGPT dans le terminal
 
@@ -49,9 +79,11 @@ Pour une mise à jour manuelle de la copie GitHub, lance `claude plugin marketpl
 
 ## Utilisation
 
-Le bandeau apparaît sur les clients qui le demandent. `@menu` demande son rafraîchissement et affiche les raccourcis sans dialogue. `@debug` liste les interfaces et les demandes de rendu observées.
+Le bandeau apparaît sur les clients qui le demandent. `@menu` demande son rafraîchissement et affiche les raccourcis sans dialogue. `@debug` liste les interfaces, les demandes de rendu observées et l’état des dernières images reçues.
 
 Utilise `@astra`, `@sol` ou `@claude` pour changer de moteur et `@status` pour vérifier le choix. `@effort high` règle la réflexion hors du menu Remote Control. `@ecriture` autorise Codex à modifier le projet sans confirmation par fichier pour cette session. `@lecture` rétablit la lecture seule.
+
+Une image peut être envoyée seule. Un message envoyé pendant que ChatGPT travaille lui est transmis dès qu’il a fini la demande en cours.
 
 ## Confidentialité
 

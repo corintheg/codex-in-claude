@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installe ou met à jour Codex in Claude depuis GitHub, avec le compte qui lance Remote Control.
 set -euo pipefail
-version=0.6.2
+version=0.6.3
 depot=corintheg/codex-in-claude
 marche=corintheg-plugins
 id="codex@$marche"
