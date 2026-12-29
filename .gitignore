@@ -1,10 +1,8 @@
-# Seuls les sources du plugin et son installateur sont suivis.
+# Seules les sources du plugin sont suivies.
 /*
 !/.gitignore
 !/.gitattributes
 !/README.md
-!/installer-codex-debian.sh
-!/installer-codex-windows.ps1
 !/codex/
 **/.claude-plugin/types/
 **/node_modules/

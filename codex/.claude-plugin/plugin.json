@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "ChatGPT dans Claude Code via Codex et ton abonnement : un sélecteur Claude / ChatGPT par session, et des agents natifs Astra, Sol, Terra ou Luna.",
   "types": "./types/index.d.ts"
 }

@@ -105,6 +105,9 @@ export function argumentsCodex(
     'apps',
     '--disable',
     'plugins',
+    // Sans AGENTS.md, les règles écrites pour Claude valent aussi pour ChatGPT.
+    '-c',
+    'project_doc_fallback_filenames=["CLAUDE.md"]',
     '--model',
     demande.modele,
     '-c',
@@ -218,6 +221,59 @@ export function lireLigne(ligne: string): Evenement | undefined {
     default:
       return undefined
   }
+}
+
+/** Une limite de l'abonnement ChatGPT : sa durée, la part utilisée et sa remise à zéro. */
+export type Fenetre = { minutes: number; pourcent: number; retour: number }
+
+/** Les messages à envoyer à « codex app-server » pour lire le quota sans rien consommer. */
+export const DEMANDE_QUOTA = [
+  { id: 1, method: 'initialize', params: { clientInfo: { name: 'codex-in-claude', version: '1' } } },
+  { method: 'initialized' },
+  { id: 2, method: 'account/rateLimits/read' },
+]
+  .map(message => `${JSON.stringify(message)}\n`)
+  .join('')
+
+/** Le quota contenu dans la réponse de Codex ; undefined tant qu'elle n'est pas arrivée. */
+export function lireQuota(sortie: string): Fenetre[] | undefined {
+  for (const ligne of sortie.split('\n')) {
+    let brut: Record<string, any> | null
+
+    try {
+      brut = JSON.parse(ligne)
+    } catch {
+      continue
+    }
+    if (brut?.['id'] !== 2) continue
+    const limites = brut['result']?.rateLimits
+
+    return [limites?.primary, limites?.secondary].flatMap(f =>
+      typeof f?.usedPercent === 'number'
+        ? [{ minutes: nombre(f.windowDurationMins), pourcent: f.usedPercent, retour: nombre(f.resetsAt) * 1000 }]
+        : [],
+    )
+  }
+
+  return undefined
+}
+
+const deux = (valeur: number) => String(valeur).padStart(2, '0')
+
+export function decrireQuota(fenetres: readonly Fenetre[], maintenant: number) {
+  return fenetres
+    .map(({ minutes, pourcent, retour }) => {
+      const nom = minutes === 10_080 ? 'semaine' : `${Math.round(minutes / 60)} h`
+      const date = new Date(retour)
+      const jour =
+        date.toDateString() === new Date(maintenant).toDateString()
+          ? ''
+          : `le ${deux(date.getDate())}/${deux(date.getMonth() + 1)} `
+      const heure = `à ${date.getHours()} h ${deux(date.getMinutes())}`
+
+      return `${nom} ${Math.round(pourcent)} %${retour ? ` (retour ${jour}${heure})` : ''}`
+    })
+    .join(' · ')
 }
 
 export type Ligne = { role: 'user' | 'assistant'; text: string; uuid?: string }

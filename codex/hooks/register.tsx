@@ -9,6 +9,8 @@ import {
   avecHistorique,
   consigne,
   consigneImage,
+  decrireQuota,
+  DEMANDE_QUOTA,
   EFFORTS,
   effortEquivalent,
   enTete,
@@ -16,6 +18,7 @@ import {
   lireDemande,
   lireLigne,
   lireModeles,
+  lireQuota,
   MODELE,
   relaisDe,
   sansRappels,
@@ -23,6 +26,7 @@ import {
   type Action,
   type Demande,
   type Evenement,
+  type Fenetre,
   type Ligne,
   type Role,
 } from './codex'
@@ -66,7 +70,7 @@ type Fiche = { role: Role; cwd: string; acces: Acces; reglages?: Demande; annonc
 
 const PRINCIPALE = 'principale'
 
-const DEPART: Choix = { moteur: 'claude', modele: MODELE, effort: 'medium', ecriture: false }
+const DEPART: Choix = { moteur: 'claude', modele: MODELE, effort: 'medium', ecriture: null }
 
 const choix = atom({ plugin: 'codex', key: 'choix' } as const, DEPART)
 
@@ -79,6 +83,10 @@ const OUTIL = 'mcp__codex__action'
 const MODES_SANS_QUESTION = ['acceptEdits', 'auto', 'bypassPermissions']
 
 const LIMITE_SORTIE = 20_000
+
+const SEUIL_QUOTA = 90
+
+const DUREE_QUOTA = 5 * 60_000
 
 const SECOURS =
   "Tu es un agent de secours. L'intégration Codex n'a pas répondu et tu n'es pas le modèle demandé. N'exécute rien et réponds exactement : « L'intégration Codex n'a pas fonctionné : aucun travail n'a été fait. »"
@@ -105,6 +113,8 @@ let estHerite = false
 
 let cheminCodex: string | undefined
 let modePermission: string | undefined
+let quota: Fenetre[] = []
+let quotaLe = 0
 let estAReproposer = false
 
 // Réserver ces identifiants au sélecteur pour ne pas détourner un modèle de passerelle.
@@ -116,12 +126,72 @@ const bandeaux = new Map<string, string>()
 const aide = [
   'Moteur : @astra · @sol · @claude',
   'Effort Codex : @effort low | medium | high | xhigh | max',
-  'Fichiers : @lecture ou @ecriture (autorise les modifications du projet pour cette session)',
+  'Fichiers : @lecture ou @ecriture pour cette session ; sinon, le mode de Claude décide (écriture en auto et acceptEdits)',
   'Remote Control : dans le menu de modèles, Opus 4.8 = Astra 6.3 et Opus 4.7 = Sol 6.2, avec l’effort du menu',
   'Activer ou couper ces raccourcis : @raccourcis oui | non',
-  'Diagnostic : @debug · État : @status',
+  'Diagnostic : @debug · État et quota ChatGPT : @status',
 ].join('\n')
 const bloque = () => modePermission === 'plan' || modePermission === 'dontAsk'
+
+/** Sans @lecture ni @ecriture, Codex écrit dans les modes où Claude modifie aussi sans demander. */
+const peutEcrire = ({ ecriture }: Choix) =>
+  !bloque() && (ecriture ?? MODES_SANS_QUESTION.includes(modePermission ?? ''))
+
+/** En revenant à Claude, un @ecriture s'oublie mais un @lecture reste. */
+const accesOublie = ({ ecriture }: Choix) => (ecriture === false ? false : null)
+
+/** Demande à Codex l'état de l'abonnement ; ne lance aucun modèle. */
+async function actualiserQuota($: EngineInterface, estForce = false) {
+  const maintenant = Date.now()
+
+  if (!estForce && maintenant - quotaLe < DUREE_QUOTA) return
+  quotaLe = maintenant
+  try {
+    const cwd = await $.session.cwd()
+    const codex = await trouverCodex($, !cwd.startsWith('/'))
+    const { token } = await $.process.open({
+      argv: [codex, 'app-server', '--disable', 'apps', '--disable', 'plugins'],
+      cwd,
+    })
+    const limite = $.clock.after(8_000, () => void $.process.close({ token }).catch(() => undefined))
+
+    try {
+      let sortie = ''
+
+      await $.process.send({ token, text: DEMANDE_QUOTA })
+      for (;;) {
+        const morceau = await $.process.read({ token })
+
+        if ('exit' in morceau) throw new Error('quota indisponible')
+        if (!('text' in morceau) || morceau.stream === 'stderr') continue
+        sortie += morceau.text
+        const lu = lireQuota(sortie)
+
+        if (lu) {
+          quota = lu
+          break
+        }
+      }
+    } finally {
+      limite.cancel()
+      await $.process.close({ token }).catch(() => undefined)
+    }
+  } catch {
+    // Mieux vaut ne rien afficher qu'un ancien chiffre.
+    quota = []
+  }
+  $.ui.invalidate('ui.render')
+}
+
+const texteQuota = () => decrireQuota(quota, Date.now())
+
+function alerteQuota() {
+  const proches = quota.filter(fenetre => fenetre.pourcent >= SEUIL_QUOTA)
+
+  return proches.length > 0
+    ? `⚠️ Quota ChatGPT presque épuisé : ${decrireQuota(proches, Date.now())}`
+    : ''
+}
 
 const decrireImages = (images: readonly ImageRecue[]) =>
   images
@@ -217,8 +287,9 @@ async function panneau($: EngineInterface, nom: string, arg: string): Promise<st
   if (nom === 'raccourcis') {
     if (arg !== 'oui' && arg !== 'non') return aide
     await $.store.set('raccourcis', arg === 'oui')
-    if (arg === 'non' && (await read($, choix)).relais) {
-      await choisir($, { moteur: 'claude', relais: false, ecriture: false })
+    const avant = await read($, choix)
+    if (arg === 'non' && avant.relais) {
+      await choisir($, { moteur: 'claude', relais: false, ecriture: accesOublie(avant) })
     }
     return arg === 'oui'
       ? 'Raccourcis du menu activés : ils s’appliquent au prochain message envoyé en Remote Control.'
@@ -229,7 +300,7 @@ async function panneau($: EngineInterface, nom: string, arg: string): Promise<st
     try { interfaces = (await $.session.surfaces()).join(', ') || 'aucune déclarée' } catch {}
     const rendu = Array.from(bandeaux, ([surface, etat]) => surface + ' (' + etat + ')')
     return [
-      'Codex 0.6.3 · mode Claude : ' + (modePermission ?? 'inconnu'),
+      'Codex 0.6.4 · mode Claude : ' + (modePermission ?? 'inconnu'),
       'Modèle reçu du client : ' + dernierModele + ' · effort ' + (effortRecu || 'non transmis'),
       'Origine du message : ' + (origine ?? 'inconnue') + (origine === 'bridge' ? ' (Remote Control)' : ''),
       'Raccourcis du menu en Remote Control : ' + ((await raccourcisActifs($)) ? 'activés' : 'coupés'),
@@ -285,7 +356,7 @@ async function sessionChatGPT($: EngineInterface): Promise<Fiche | null> {
   return {
     role: 'session',
     cwd: await $.session.cwd(),
-    acces: { ecriture: voulu.ecriture && !bloque(), horsGit: true },
+    acces: { ecriture: peutEcrire(voulu), horsGit: true },
     reglages: { modele: voulu.modele, effort: voulu.effort, texte: '' },
     // Le menu affiche un nom de modèle Claude : la réponse dit quel moteur a vraiment servi.
     ...(voulu.relais ? { annonce: enTete(await nomDe($, voulu.modele), voulu.effort) } : {}),
@@ -564,7 +635,7 @@ export const register: Register = on => {
       const dernier = (await $.store.get('choix')) as Partial<Choix> | undefined
 
       if (dernier) {
-        await update($, choix, () => ({ ...DEPART, ...dernier, ecriture: false }))
+        await update($, choix, () => ({ ...DEPART, ...dernier, ecriture: null }))
         estHerite = true
       }
     }
@@ -649,7 +720,7 @@ export const register: Register = on => {
     })
     const actuel = await read($, choix)
 
-    return { text: `Cette session continue avec ${actuel.modele} (effort ${actuel.effort}, ${actuel.ecriture ? 'peut modifier les fichiers' : 'lecture seule'}).`, isTextDisplayOnly: true }
+    return { text: `Cette session continue avec ${actuel.modele} (effort ${actuel.effort}, ${peutEcrire(actuel) ? 'peut modifier les fichiers' : 'lecture seule'}).`, isTextDisplayOnly: true }
   })
 
   on('command.run', { command: 'claude' }, async $ => {
@@ -681,6 +752,7 @@ export const register: Register = on => {
     const liste = await read($, modeles)
     const { Box, Select, Text } = $.ui.resolve(e)
     const estChatGPT = actuel.moteur === 'chatgpt'
+    const consomme = texteQuota()
     const options = liste.map(m => ({ value: m.id, label: m.nom }))
 
     if (!liste.some(m => m.id === actuel.modele)) {
@@ -722,11 +794,11 @@ export const register: Register = on => {
               { value: 'lecture', label: 'Lecture seule' },
               { value: 'ecriture', label: 'Peut modifier' },
             ]}
-            value={actuel.ecriture && !bloque() ? 'ecriture' : 'lecture'}
+            value={peutEcrire(actuel) ? 'ecriture' : 'lecture'}
             onSelect={valeur => choisir($, { ecriture: valeur === 'ecriture' && !bloque() })}
           />
         )}
-        {estChatGPT && <Text dimColor>Quota Codex</Text>}
+        {estChatGPT && <Text dimColor>{consomme ? `Quota ChatGPT : ${consomme}` : 'Quota ChatGPT'}</Text>}
       </Box>
     )
   })
@@ -810,7 +882,7 @@ export const register: Register = on => {
         // À distance, un modèle Claude pris dans le menu veut dire Claude.
         (estDistant && avant.moteur === 'chatgpt' && (aChange || estHerite))
       ) {
-        await choisir($, { moteur: 'claude', natif: false, relais: false, ecriture: false })
+        await choisir($, { moteur: 'claude', natif: false, relais: false, ecriture: accesOublie(avant) })
       }
       estHerite = false
       const commande = raccourci.exec((demandes.get(e.turnId) ?? '').trim())
@@ -830,12 +902,16 @@ export const register: Register = on => {
         }
         if (local || (!instruction && (!imagesDuTour.get(e.turnId)?.length || nom === 'claude')) || nom === 'status') {
           const actif = await read($, choix)
-          const acces = actif.ecriture && !bloque() ? 'peut modifier' : 'lecture seule'
+          const acces = peutEcrire(actif) ? 'peut modifier' : 'lecture seule'
           const etat = nom === 'status' && instruction
             ? 'Utilise @status seul. Aucune tâche lancée.'
             : actif.moteur === 'claude' ? 'Moteur actif : Claude.'
             : `Moteur actif : ChatGPT · ${actif.modele} · ${actif.effort} · ${acces}.`
-          const answer = detail ? etat + '\n\n' + detail : etat
+          let answer = detail ? etat + '\n\n' + detail : etat
+          if (nom === 'status' && !instruction) {
+            await actualiserQuota($, true)
+            answer += '\nQuota ChatGPT : ' + (texteQuota() || 'indisponible') + '.'
+          }
           const usage = consommation('codex-local')
           yield { kind: 'text', index: 0, text: answer }
           yield { kind: 'stop', stopReason: 'end_turn', usage }
@@ -880,7 +956,11 @@ export const register: Register = on => {
         execution = await lancer($, id, e.turnId, fiche)
       }
       modele = execution.demande.modele
-      if (id === PRINCIPALE) servis.add(e.turnId)
+      if (id === PRINCIPALE) {
+        servis.add(e.turnId)
+        // En parallèle de la réponse : elle n'attend pas le quota.
+        void actualiserQuota($)
+      }
 
       for (;;) {
         const evenement = execution.attente.shift()
@@ -954,6 +1034,8 @@ export const register: Register = on => {
               : consommation(modele, evenement.entree, evenement.cache, evenement.sortie)
 
           if (!reponse || reponse === fiche?.annonce) yield texte('Codex a terminé sans message final.')
+          const alerte = id === PRINCIPALE ? alerteQuota() : ''
+          if (alerte) yield texte(alerte)
           await fermer($, id)
           yield { kind: 'stop', stopReason: 'end_turn', usage }
 
@@ -974,6 +1056,11 @@ export const register: Register = on => {
       yield texte(
         `Échec de l'agent Codex (${modele}) : ${erreur instanceof Error ? erreur.message : String(erreur)}`,
       )
+      if (id === PRINCIPALE) {
+        await actualiserQuota($, true)
+        const alerte = alerteQuota()
+        if (alerte) yield texte(alerte)
+      }
       yield { kind: 'stop', stopReason: 'end_turn', usage }
 
       return {

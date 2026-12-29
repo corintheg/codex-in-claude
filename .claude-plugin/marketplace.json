@@ -2,5 +2,5 @@
   "name": "corintheg-plugins",
   "owner": { "name": "corintheg" },
   "description": "Codex dans Claude Code sur Windows et Debian",
-  "plugins": [{ "name": "codex", "source": "./codex", "version": "0.6.3" }]
+  "plugins": [{ "name": "codex", "source": "./codex", "version": "0.6.4" }]
 }

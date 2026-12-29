@@ -2,7 +2,8 @@ export type Choix = {
   moteur: 'claude' | 'chatgpt'
   modele: string
   effort: string
-  ecriture: boolean
+  /** null : suit le mode de permission de Claude. */
+  ecriture: boolean | null
   natif?: boolean
   /** Choisi dans le menu de modèles d'un client Remote Control. */
   relais?: boolean

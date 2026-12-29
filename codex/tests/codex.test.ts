@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { consigne, consigneImage, ACCES, argumentsCodex, commandeLisible, effortEquivalent, enTete, historique, lireDemande, lireLigne, relaisDe } from '../hooks/codex'
+import { consigne, consigneImage, ACCES, argumentsCodex, commandeLisible, decrireQuota, effortEquivalent, enTete, historique, lireDemande, lireLigne, lireQuota, relaisDe } from '../hooks/codex'
 
 const ligne = (valeur: unknown) => `${JSON.stringify(valeur)}\n`
 
@@ -183,6 +183,7 @@ test('raccourcis texte dans la session principale', async ($, on) => {
   on('session.messages', () => ({ value: [{ role: 'user', text: message }] }) as never)
   on('process.run', () => ({ value: { exitCode: 0, stdout: 'C:\\Codex\r\n', stderr: '' } }) as never)
   on('process.open', (_, e) => {
+    if (e.argv.includes('app-server')) return { deny: 'pas de quota ici' } as never
     lancement = e.argv
     codex++
     return { value: { token: 'jeton' } } as never
@@ -290,11 +291,13 @@ test("l'annonce du moteur n'est pas renvoyée dans l'historique", async () => {
 
 /** Une session principale dont Codex est simulé : `tour` envoie un message depuis une origine. */
 function simuler($: any, on: any, memoire: Record<string, unknown> = {}) {
-  const vu = { claude: 0, codex: 0, argv: [] as readonly string[], envoye: '' }
+  const vu = { claude: 0, codex: 0, argv: [] as readonly string[], envoye: '', quota: '' }
   const sorties: string[] = []
   let message = ''
   let modele = ''
   let n = 0
+  const pourQuota = (e: any) => e.subject.argv.includes('app-server')
+  mock.clock(on)
   on('store.get', (_: any, e: any) => ({ value: memoire[e.key] }))
   on('store.set', (_: any, e: any) => { memoire[e.key] = e.value; return { value: undefined } })
   on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
@@ -309,11 +312,13 @@ function simuler($: any, on: any, memoire: Record<string, unknown> = {}) {
   on('session.surfaces', () => ({ value: [] }))
   on('session.messages', () => ({ value: [{ role: 'user', text: message }] }))
   on('process.run', () => ({ value: { exitCode: 0, stdout: 'bienvenue\n/home/test/.local/bin/codex\n', stderr: '' } }))
-  on('process.open', (_: any, e: any) => { vu.codex++; vu.argv = e.argv; return { value: { token: 'jeton' } } })
-  on('process.send', (_: any, e: any) => { vu.envoye = e.text; return { value: undefined } })
+  on('process.open', (_: any, e: any) => {
+    if (e.argv.includes('app-server')) return vu.quota ? { value: { token: 'jeton-quota' } } : { deny: 'pas de quota ici' }
+    vu.codex++; vu.argv = e.argv; return { value: { token: 'jeton' } } })
+  on('process.send', (_: any, e: any) => { if (!pourQuota(e)) vu.envoye = e.text; return { value: undefined } })
   on('classic.UserPromptSubmit', () => ({}))
   for (const nom of ['process.end', 'process.close']) on(nom, () => ({ value: undefined }))
-  on('process.read', () => ({ value: { stream: 'stdout', text: sorties.shift() ??
+  on('process.read', (_: any, e: any) => ({ value: { stream: 'stdout', text: pourQuota(e) ? vu.quota : sorties.shift() ??
     ligne({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'Lu' } }) +
     ligne({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }) } }))
   const tour = async (origine: string, text: string, model: string, effort?: string): Promise<string> => {
@@ -494,4 +499,69 @@ test('un message envoyé pendant le travail de Codex lui est transmis une seule 
 test("la consigne d'écriture fonctionne aussi sans bandeau", async () => {
   expect(consigne('session', 'x', false).includes('@ecriture')).toBe(true)
   expect(consigne('session', 'x', false).includes('au-dessus')).toBe(false)
+})
+
+const reponseQuota = (semaine: number) =>
+  ligne({ id: 1, result: {} }) +
+  ligne({ id: 2, result: { rateLimits: {
+    primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1_798_537_290 },
+    secondary: { usedPercent: semaine, windowDurationMins: 10_080, resetsAt: 1_799_106_090 },
+  } } })
+
+test('le quota est lu dans la réponse de Codex', async () => {
+  expect(lireQuota(ligne({ id: 1, result: {} }))).toBe(undefined)
+  expect(lireQuota(ligne({ id: 2, error: { message: 'non connecté' } }))).toEqual([])
+  const quota = lireQuota(reponseQuota(98)) ?? []
+  const texte = decrireQuota(quota, 1_798_530_000_000)
+
+  expect(texte.startsWith('5 h 12 % (retour à ')).toBe(true)
+  expect(/ · semaine 98 % \(retour le \d\d\/01 à \d+ h \d\d\)$/.test(texte)).toBe(true)
+})
+
+test('@status donne le quota, et une réponse avertit près de la limite', async ($, on) => {
+  const { vu, tour } = simuler($, on)
+
+  expect((await tour('bridge', '@status', 'claude-opus-4-8', 'high')).endsWith('Quota ChatGPT : indisponible.')).toBe(true)
+  vu.quota = reponseQuota(40)
+  expect((await tour('bridge', '@status', 'claude-opus-4-8', 'high')).includes('semaine 40 %')).toBe(true)
+  expect((await tour('bridge', 'Bonjour', 'claude-opus-4-8', 'high')).includes('presque épuisé')).toBe(false)
+  vu.quota = reponseQuota(95)
+  await tour('bridge', '@status', 'claude-opus-4-8', 'high')
+  const reponse = await tour('bridge', 'Encore', 'claude-opus-4-8', 'high')
+
+  expect(reponse.includes('Lu\n\n⚠️ Quota ChatGPT presque épuisé : semaine 95 %')).toBe(true)
+  expect(reponse.includes('5 h 12 %')).toBe(false)
+})
+
+test('les droits de Codex suivent le mode de Claude, sauf choix explicite', async ($, on) => {
+  const { vu, tour } = simuler($, on)
+  const bac = async (mode: string, text = 'Bonjour ' + mode) => {
+    await $.classic.UserPromptSubmit({ hook_event_name: 'UserPromptSubmit', prompt: text, permission_mode: mode } as never)
+    await tour('bridge', text, 'claude-opus-4-8', 'high')
+    return vu.argv.find(arg => arg.startsWith('sandbox_mode='))
+  }
+  const ECRITURE = 'sandbox_mode="workspace-write"'
+  const LECTURE = 'sandbox_mode="read-only"'
+
+  for (const mode of ['auto', 'acceptEdits', 'bypassPermissions']) expect(await bac(mode)).toBe(ECRITURE)
+  for (const mode of ['default', 'plan', 'dontAsk']) expect(await bac(mode)).toBe(LECTURE)
+
+  await tour('bridge', '@lecture', 'claude-opus-4-8', 'high')
+  expect(await bac('auto')).toBe(LECTURE)
+  // Un @lecture survit à un passage par Claude.
+  await tour('bridge', 'Retour', 'claude-opus-5-6', 'high')
+  expect(await bac('auto')).toBe(LECTURE)
+
+  await bac('default')
+  await tour('bridge', '@ecriture', 'claude-opus-4-8', 'high')
+  expect(await bac('default')).toBe(ECRITURE)
+  expect(await bac('plan')).toBe(LECTURE)
+})
+
+test('Codex lit CLAUDE.md à défaut de AGENTS.md', async () => {
+  for (const fil of [undefined, 'fil']) {
+    const args = argumentsCodex('codex', ACCES.relecteur, lireDemande('test'), fil)
+    const position = args.indexOf('project_doc_fallback_filenames=["CLAUDE.md"]')
+    expect(position > 0 && args[position - 1] === '-c').toBe(true)
+  }
 })
