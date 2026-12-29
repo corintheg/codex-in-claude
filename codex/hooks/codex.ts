@@ -260,6 +260,16 @@ export function lireQuota(sortie: string): Fenetre[] | undefined {
 
 const deux = (valeur: number) => String(valeur).padStart(2, '0')
 
+/** « 45 min », « 1 h 36 » ou « 6 j 15 h ». */
+export function dureeLisible(ms: number) {
+  const minutes = Math.max(1, Math.ceil(ms / 60_000))
+  const heures = Math.floor(minutes / 60)
+
+  if (heures >= 24) return `${Math.floor(heures / 24)} j ${heures % 24} h`
+
+  return heures > 0 ? `${heures} h ${deux(minutes % 60)}` : `${minutes} min`
+}
+
 export function decrireQuota(fenetres: readonly Fenetre[], maintenant: number) {
   return fenetres
     .map(({ minutes, pourcent, retour }) => {
@@ -271,7 +281,7 @@ export function decrireQuota(fenetres: readonly Fenetre[], maintenant: number) {
           : `le ${deux(date.getDate())}/${deux(date.getMonth() + 1)} `
       const heure = `à ${date.getHours()} h ${deux(date.getMinutes())}`
 
-      return `${nom} ${Math.round(pourcent)} %${retour ? ` (retour ${jour}${heure})` : ''}`
+      return `${nom} ${Math.round(pourcent)} %${retour ? ` (retour dans ${dureeLisible(retour - maintenant)}, ${jour}${heure})` : ''}`
     })
     .join(' · ')
 }

@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { consigne, consigneImage, ACCES, argumentsCodex, commandeLisible, decrireQuota, effortEquivalent, enTete, historique, lireDemande, lireLigne, lireQuota, relaisDe } from '../hooks/codex'
+import { consigne, consigneImage, ACCES, argumentsCodex, commandeLisible, decrireQuota, dureeLisible, effortEquivalent, enTete, historique, lireDemande, lireLigne, lireQuota, relaisDe } from '../hooks/codex'
 
 const ligne = (valeur: unknown) => `${JSON.stringify(valeur)}\n`
 
@@ -514,8 +514,15 @@ test('le quota est lu dans la réponse de Codex', async () => {
   const quota = lireQuota(reponseQuota(98)) ?? []
   const texte = decrireQuota(quota, 1_798_530_000_000)
 
-  expect(texte.startsWith('5 h 12 % (retour à ')).toBe(true)
-  expect(/ · semaine 98 % \(retour le \d\d\/01 à \d+ h \d\d\)$/.test(texte)).toBe(true)
+  expect(texte.startsWith('5 h 12 % (retour dans 2 h 02, ')).toBe(true)
+  expect(/ · semaine 98 % \(retour dans 6 j 16 h, le \d\d\/01 à \d+ h \d\d\)$/.test(texte)).toBe(true)
+})
+
+test('le temps restant est lisible', async () => {
+  expect(dureeLisible(45 * 60_000)).toBe('45 min')
+  expect(dureeLisible(96 * 60_000)).toBe('1 h 36')
+  expect(dureeLisible(24 * 3_600_000)).toBe('1 j 0 h')
+  expect(dureeLisible(-1)).toBe('1 min')
 })
 
 test('@status donne le quota, et une réponse avertit près de la limite', async ($, on) => {
